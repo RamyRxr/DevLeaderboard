@@ -8,10 +8,16 @@ import {
 import { aggregate } from "./aggregator.js";
 import { collectContributions, type CollectorClient } from "./collector.js";
 import { rangeKeyFor, type CustomRange, type Period } from "./periods.js";
-import type { CollectResult, SyncResult } from "./types.js";
+import type {
+    CollectResult,
+    LeaderboardBaseline,
+    SnapshotContributor,
+    SyncResult,
+} from "./types.js";
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
+const BASELINE_MS = 24 * HOUR_MS;
 
 /**
  * How long a cached snapshot is served before a non-forced refresh recomputes
@@ -79,6 +85,10 @@ interface SyncOptions {
 // One refresh per org+period+range at a time; concurrent callers await the same run.
 const inFlight = new Map<string, Promise<SyncResult>>();
 
+/** Ranks keyed by contributor id, the identity `aggregate` merges by. */
+const ranksOf = (contributors: readonly SnapshotContributor[]): Record<string, number> =>
+    Object.fromEntries(contributors.map((entry) => [entry.key, entry.rank]));
+
 const toResult = (snapshot: LeaderboardSnapshotAttrs, skipped: boolean): SyncResult => ({
     orgLogin: snapshot.orgLogin,
     period: snapshot.period,
@@ -100,16 +110,15 @@ const runSync = async (
     const rangeKey = options.rangeKey ?? rangeKeyFor(period, options.customRange);
     const find = options.find ?? findSnapshot;
 
-    // Serve a fresh cached snapshot without spending GitHub quota. The
-    // explicit Refresh button sets `force`, so a user can always demand new data.
-    if (!options.force) {
-        const existing = await find(orgLogin, period, rangeKey);
-        if (
-            existing !== null &&
-            now.getTime() - existing.generatedAt.getTime() < FRESHNESS_MS[period]
-        ) {
-            return toResult(existing, true);
-        }
+    // The stored doc is needed even for a forced refresh: it holds the ranks
+    // used to rotate the baseline. Serve it while fresh unless `force` is set.
+    const existing = await find(orgLogin, period, rangeKey);
+    if (
+        !options.force &&
+        existing !== null &&
+        now.getTime() - existing.generatedAt.getTime() < FRESHNESS_MS[period]
+    ) {
+        return toResult(existing, true);
     }
 
     const collect = options.collect ?? collectContributions;
@@ -124,6 +133,30 @@ const runSync = async (
         extraReposFor(orgLogin),
     );
     const entries = aggregate(contributors, config.Score);
+    const currentRanks = ranksOf(entries);
+
+    // Custom ranges have no stable day-to-day comparison, and Dev ranks come
+    // from the MCID roster at read time, so neither gets a baseline.
+    let baseline: LeaderboardBaseline | undefined;
+    let deltaRanks: Record<string, number> | undefined;
+    if (period !== "custom") {
+        const previous = existing?.baseline;
+        if (previous === undefined) {
+            // No usable baseline yet: start the window here, show no movement.
+            baseline = { capturedAt: now, ranks: currentRanks };
+        } else if (now.getTime() - previous.capturedAt.getTime() >= BASELINE_MS) {
+            // Expired: rotate to the ranks of the pre-refresh doc and measure
+            // movement against this newly stored baseline.
+            baseline = {
+                capturedAt: now,
+                ranks: existing === null ? currentRanks : ranksOf(existing.contributors),
+            };
+            deltaRanks = baseline.ranks;
+        } else {
+            baseline = previous;
+            deltaRanks = previous.ranks;
+        }
+    }
 
     const snapshot: SnapshotInput = {
         orgLogin: orgLogin.toLowerCase(),
@@ -133,17 +166,24 @@ const runSync = async (
         windowFrom: window.from,
         windowTo: window.to,
         generatedAt: now,
-        contributors: entries.map((entry) => ({
-            key: entry.key,
-            login: entry.login,
-            avatarUrl: entry.avatarUrl,
-            commits: entry.commits,
-            pullRequests: entry.pullRequests,
-            reviews: entry.reviews,
-            issues: entry.issues,
-            score: entry.score,
-            rank: entry.rank,
-        })),
+        contributors: entries.map((entry) => {
+            const previousRank = deltaRanks?.[entry.key];
+            return {
+                key: entry.key,
+                login: entry.login,
+                avatarUrl: entry.avatarUrl,
+                commits: entry.commits,
+                pullRequests: entry.pullRequests,
+                reviews: entry.reviews,
+                issues: entry.issues,
+                score: entry.score,
+                rank: entry.rank,
+                ...(deltaRanks !== undefined
+                    ? { rankChange: previousRank === undefined ? null : previousRank - entry.rank }
+                    : {}),
+            };
+        }),
+        baseline,
         warnings,
     };
 
